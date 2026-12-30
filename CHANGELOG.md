@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+
+- **Grab materials** always requests one craft. Use `/mg crafts <amount>` to request a batch.
+- Skips Extended and Warband Bank stacks larger than the remaining shortage.
+- Continues checking other reagents when a transfer is rejected or unconfirmed.
+
 ## 1.1.0
 
 - Added **Grab materials** to the profession window.

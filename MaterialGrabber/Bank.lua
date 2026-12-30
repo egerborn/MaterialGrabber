@@ -188,19 +188,25 @@ local function nativeSource(id)
     return nil, locked
 end
 
-local function extendedSource(id)
-    local best
+local function extendedSource(id, limit)
+    local best, bestKey, found
     for key, item in pairs(snapshot.slots) do
-        if item.id == id and (not best or key < best) then best = key end
+        if item.id == id and item.count > 0 then
+            found = true
+            if item.count <= limit and
+                (not best or item.count > best.count or (item.count == best.count and key < bestKey)) then
+                best, bestKey = item, key
+            end
+        end
     end
-    return best and snapshot.slots[best]
+    return best, found
 end
 
-local function destination(source)
+local function destination(source, totalCapacity)
     local maxStack = select(8, GetItemInfo(source.link or source.id)) or 1
     local family = GetItemFamily(source.link or source.id) or 0
     local itemString = source.link and source.link:match("|H(item:[^|]+)|h")
-    local free, lockedMatch
+    local free, lockedMatch, capacity = nil, nil, 0
     for bag = 0, backpackBags do
         local _, bagFamily = GetContainerNumFreeSlots(bag)
         local fits = bag == 0 or bagFamily == 0 or
@@ -210,20 +216,41 @@ local function destination(source)
                 local id, count, locked, link, texture = bagItem(bag, slot)
                 if id == source.id and (not itemString or (link and link:match("|H(item:[^|]+)|h") == itemString))
                     and count < maxStack then
-                    if not locked then return { bag = bag, slot = slot, room = maxStack - count } end
-                    lockedMatch = true
-                elseif not free and not id and not texture and not locked then
-                    free = { bag = bag, slot = slot, room = maxStack }
+                    if locked then
+                        lockedMatch = true
+                    elseif totalCapacity then
+                        capacity = capacity + maxStack - count
+                    else
+                        return { bag = bag, slot = slot, room = maxStack - count }
+                    end
+                elseif not id and not texture and not locked then
+                    if totalCapacity then
+                        capacity = capacity + maxStack
+                    elseif not free then
+                        free = { bag = bag, slot = slot, room = maxStack }
+                    end
                 end
             end
         end
     end
-    return free, lockedMatch
+    return free, lockedMatch, capacity
 end
 
 function Bank.Plan(store, itemID, quantity)
-    local source, locked
-    if store == 2 then source, locked = nativeSource(itemID) else source = extendedSource(itemID) end
+    if store ~= 2 then
+        local _, busy, capacity = destination({ id = itemID }, true)
+        local source, found = extendedSource(itemID, math.min(quantity, capacity))
+        if not source then
+            if not found then return nil, "Unavailable in this bank." end
+            if extendedSource(itemID, quantity) then
+                return nil, busy and "Waiting for a locked inventory stack." or "No room for a whole bank stack.", busy
+            end
+            return nil, "Only larger stacks in this bank."
+        end
+        return { store = store, source = source, count = source.count, before = Bank.InventoryCount(itemID) }
+    end
+
+    local source, locked = nativeSource(itemID)
     if not source then
         return nil, locked and "Waiting for a locked bank stack." or "Unavailable in this bank.", locked
     end
@@ -241,8 +268,10 @@ end
 function Bank.Move(move)
     local source, target = move.source, move.target
     if move.store ~= 2 then
-        -- Ebonhold selects a valid inventory destination with its native auto-withdraw mode.
-        ExtBankMove(source.bag, source.slot, 254, 0, move.count)
+        -- Ebonhold's auto-withdraw can move the entire source stack even with a count.
+        -- The planner admits only full stacks that fit the outstanding request.
+        if move.count ~= source.count then return false end
+        ExtBankMove(source.bag, source.slot, 254, 0, 0)
         return true
     end
 

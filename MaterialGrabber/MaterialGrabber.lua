@@ -35,15 +35,14 @@ local function recipeSelection()
         if not index or index < 1 then return end
         local name, category = GetTradeSkillInfo(index)
         if name and category ~= "header" and category ~= "subheader" then
-            local crafts = shown(TradeSkillInputBox) and integer(TradeSkillInputBox:GetText()) or 1
-            return name, index, crafts, GetTradeSkillNumReagents, GetTradeSkillReagentInfo, GetTradeSkillReagentItemLink
+            return name, index, GetTradeSkillNumReagents, GetTradeSkillReagentInfo, GetTradeSkillReagentItemLink
         end
     elseif shown(CraftFrame) and GetCraftSelectionIndex and GetCraftReagentItemLink then
         local index = GetCraftSelectionIndex()
         if not index or index < 1 then return end
         local name, _, category = GetCraftInfo(index)
         if name and category ~= "header" and category ~= "subheader" then
-            return name, index, 1, GetCraftNumReagents, GetCraftReagentInfo, GetCraftReagentItemLink
+            return name, index, GetCraftNumReagents, GetCraftReagentInfo, GetCraftReagentItemLink
         end
     end
 end
@@ -78,7 +77,10 @@ local function shortages()
     local lines = {}
     for _, request in ipairs(job.requests) do
         local amount = missing(request)
-        if amount > 0 then lines[#lines + 1] = ("%s x%d"):format(request.name, amount) end
+        if amount > 0 then
+            local note = request.note and (" (" .. request.note .. ")") or ""
+            lines[#lines + 1] = ("%s x%d%s"):format(request.name, amount, note)
+        end
     end
     for _, reagent in ipairs(job.unresolved) do lines[#lines + 1] = reagent end
     return lines
@@ -86,7 +88,7 @@ end
 
 local function hasKnownShortage()
     for _, request in ipairs(job.requests) do
-        if missing(request) > 0 then return true end
+        if not request.skip and missing(request) > 0 then return true end
     end
     return false
 end
@@ -97,12 +99,15 @@ local function stop(reason)
     if #lines > 0 then
         message = ("%s\n\nMoved %d. Still missing:\n%s")
             :format(job.title, job.moved, table.concat(lines, "\n"))
+    elseif job.warning then
+        message = ("%s\n\nMoved %d."):format(job.title, job.moved)
     elseif job.moved == 0 then
         message = job.title .. "\n\nAll required materials are already in your bags."
     else
         message = ("%s\n\nAll requested materials were pulled (%d items)."):format(job.title, job.moved)
     end
     if reason then message = message .. "\n\n" .. reason end
+    if job.warning then message = message .. "\n\n" .. job.warning end
     if job.restoreStore ~= nil and Bank.VisibleExtendedStore() ~= nil then Bank.Select(job.restoreStore) end
     job, pending = nil, nil
     popup(message)
@@ -125,8 +130,8 @@ local function start(title, requests, unresolved)
     end
 end
 
-local function grabRecipe()
-    local name, index, crafts, countReagents, reagentInfo, reagentLink = recipeSelection()
+local function grabRecipe(crafts)
+    local name, index, countReagents, reagentInfo, reagentLink = recipeSelection()
     if not name then popup("Select a profession recipe first."); return end
     local requests, unresolved = recipeRequests(index, crafts, countReagents, reagentInfo, reagentLink)
     local title = crafts > 1 and (name .. " x" .. crafts) or name
@@ -137,6 +142,12 @@ local function nextStore()
     job.storeIndex = job.storeIndex + 1
     job.store = job.stores[job.storeIndex]
     job.index, job.storeDeadline, job.lockDeadline = 1, nil, nil
+end
+
+local function skipTransfer(request, note, warning)
+    request.skip, request.note = true, note
+    job.warning = warning
+    pending = nil
 end
 
 local function advance()
@@ -151,10 +162,12 @@ local function advance()
             if request.remaining then request.remaining = math.max(0, request.remaining - gained) end
             local expected = pending.count
             pending = nil
-            if gained > expected then stop("The bank moved more than requested."); return end
+            if gained > expected then
+                skipTransfer(request, "bank moved more than requested",
+                    request.name .. ": the bank moved more than requested.")
+            end
         elseif now >= pending.deadline then
-            stop("A transfer was unconfirmed. Check your bags before trying again.")
-            return
+            skipTransfer(request, "transfer unconfirmed", "Check your bags before retrying any unconfirmed transfer.")
         else
             return
         end
@@ -190,7 +203,7 @@ local function advance()
     end
 
     local amount = missing(request)
-    if amount == 0 then
+    if amount == 0 or request.skip then
         job.index = job.index + 1
         return
     end
@@ -200,14 +213,18 @@ local function advance()
             job.lockDeadline = job.lockDeadline or now + 3
             if now < job.lockDeadline then return end
         end
-        if blocked ~= "Unavailable in this bank." then job.blocked = blocked end
+        if blocked ~= "Unavailable in this bank." then
+            request.note = blocked:gsub("%.$", "")
+        end
         job.index, job.lockDeadline = job.index + 1, nil
         return
     end
     job.lockDeadline = nil
     pending = move
     pending.deadline = now + 5
-    if not Bank.Move(move) then stop("The transfer was rejected. Check your bags."); return end
+    if not Bank.Move(move) then
+        skipTransfer(request, "transfer rejected", "Check your bags before retrying any rejected transfer.")
+    end
 end
 
 local function attach(frame)
@@ -217,7 +234,7 @@ local function attach(frame)
     button:SetHeight(22)
     button:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -22, 53)
     button:SetText("Grab materials")
-    button:SetScript("OnClick", grabRecipe)
+    button:SetScript("OnClick", function() grabRecipe(1) end)
     buttons[frame] = button
 end
 
@@ -261,11 +278,13 @@ end)
 SLASH_MATERIALGRABBER1 = "/materialgrabber"
 SLASH_MATERIALGRABBER2 = "/mg"
 SlashCmdList.MATERIALGRABBER = function(text)
-    if not text or text:match("^%s*$") then grabRecipe(); return end
+    if not text or text:match("^%s*$") then grabRecipe(1); return end
+    local crafts = integer(text:match("^%s*crafts%s+(%d+)%s*$"))
+    if crafts then grabRecipe(crafts); return end
     local item, quantity = text:match("^%s*(.-)%s+(%d+)%s*$")
     local id = item and (Bank.ItemID(item) or integer(item))
     local amount = integer(quantity)
-    if not id or not amount then popup("Usage: /mg itemID amount"); return end
+    if not id or not amount then popup("Usage: /mg crafts amount or /mg itemID amount"); return end
     local name = GetItemInfo(id) or ("Item " .. id)
     start(name, { { id = id, name = name, remaining = amount } })
 end
