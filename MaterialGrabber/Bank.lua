@@ -188,25 +188,27 @@ local function nativeSource(id)
     return nil, locked
 end
 
-local function extendedSource(id, limit)
-    local best, bestKey, found
+local function extendedSource(id, limit, oversized)
+    local best, bestKey, larger, largerKey
     for key, item in pairs(snapshot.slots) do
         if item.id == id and item.count > 0 then
-            found = true
             if item.count <= limit and
                 (not best or item.count > best.count or (item.count == best.count and key < bestKey)) then
                 best, bestKey = item, key
+            elseif item.count > limit and item.count <= oversized and
+                (not larger or item.count < larger.count or (item.count == larger.count and key < largerKey)) then
+                larger, largerKey = item, key
             end
         end
     end
-    return best, found
+    return best or larger
 end
 
 local function destination(source, totalCapacity)
     local maxStack = select(8, GetItemInfo(source.link or source.id)) or 1
     local family = GetItemFamily(source.link or source.id) or 0
     local itemString = source.link and source.link:match("|H(item:[^|]+)|h")
-    local free, lockedMatch, capacity = nil, nil, 0
+    local free, lockedMatch, capacity, empty = nil, nil, 0, 0
     for bag = 0, backpackBags do
         local _, bagFamily = GetContainerNumFreeSlots(bag)
         local fits = bag == 0 or bagFamily == 0 or
@@ -224,30 +226,49 @@ local function destination(source, totalCapacity)
                         return { bag = bag, slot = slot, room = maxStack - count }
                     end
                 elseif not id and not texture and not locked then
+                    empty = empty + 1
+                    free = free or { bag = bag, slot = slot, room = maxStack }
                     if totalCapacity then
                         capacity = capacity + maxStack
-                    elseif not free then
-                        free = { bag = bag, slot = slot, room = maxStack }
                     end
                 end
             end
         end
     end
-    return free, lockedMatch, capacity
+    return free, lockedMatch, capacity, math.max(0, empty - 1) * maxStack
+end
+
+local function inventoryStacks(itemID)
+    local stacks = {}
+    for bag = 0, backpackBags do
+        for slot = 1, GetContainerNumSlots(bag) do
+            local id, count, locked = bagItem(bag, slot)
+            if id == itemID then
+                local key = bag * 256 + slot
+                stacks[key] = { bag = bag, slot = slot, count = count, locked = locked }
+            end
+        end
+    end
+    return stacks
 end
 
 function Bank.Plan(store, itemID, quantity)
     if store ~= 2 then
-        local _, busy, capacity = destination({ id = itemID }, true)
-        local source, found = extendedSource(itemID, math.min(quantity, capacity))
+        local _, busy, capacity, temporaryCapacity = destination({ id = itemID }, true)
+        local source = extendedSource(itemID, math.min(quantity, capacity), temporaryCapacity)
         if not source then
-            if not found then return nil, "Unavailable in this bank." end
-            if extendedSource(itemID, quantity) then
-                return nil, busy and "Waiting for a locked inventory stack." or "No room for a whole bank stack.", busy
-            end
-            return nil, "Only larger stacks in this bank."
+            if not extendedSource(itemID, math.huge, 0) then return nil, "Unavailable in this bank." end
+            return nil, busy and "Waiting for a locked inventory stack." or "Not enough temporary bag space.", busy
         end
-        return { store = store, source = source, count = source.count, before = Bank.InventoryCount(itemID) }
+        local move = {
+            store = store, source = source, count = source.count,
+            before = Bank.InventoryCount(itemID),
+        }
+        if source.count > quantity then
+            move.beforeStacks = inventoryStacks(itemID)
+            move.surplus, move.returned = source.count - quantity, 0
+        end
+        return move
     end
 
     local source, locked = nativeSource(itemID)
@@ -268,8 +289,8 @@ end
 function Bank.Move(move)
     local source, target = move.source, move.target
     if move.store ~= 2 then
-        -- Ebonhold's auto-withdraw can move the entire source stack even with a count.
-        -- The planner admits only full stacks that fit the outstanding request.
+        -- Ebonhold auto-withdraws the full stack. An oversized move is planned
+        -- only with room to isolate its surplus for the return.
         if move.count ~= source.count then return false end
         ExtBankMove(source.bag, source.slot, 254, 0, 0)
         return true
@@ -284,6 +305,64 @@ function Bank.Move(move)
         return false
     end
     return true
+end
+
+local function splitReturn(stack, free, count)
+    SplitContainerItem(stack.bag, stack.slot, count)
+    if not CursorHasItem() then return false end
+    PickupContainerItem(free.bag, free.slot)
+    if GetCursorInfo() then
+        ClearCursor()
+        return false
+    end
+    return true
+end
+
+function Bank.ReturnPortion(move)
+    local id = move.source.id
+    local remaining = move.surplus - move.returned
+    local split, splitCount
+    for key, stack in pairs(inventoryStacks(id)) do
+        local original = move.beforeStacks[key]
+        local received = stack.count - (original and original.count or 0)
+        if not stack.locked and received > 0 then
+            if received == stack.count and received <= remaining then
+                return { bag = stack.bag, slot = stack.slot, count = received }
+            end
+            local amount = math.min(received, remaining)
+            if not splitCount or amount > splitCount then split, splitCount = stack, amount end
+        end
+    end
+    if not split then return end
+    local free = destination({ id = id }, true)
+    if not free then return end
+    if not splitReturn(split, free, splitCount) then return end
+    return { bag = free.bag, slot = free.slot, count = splitCount }
+end
+
+local function bankSlot(move)
+    local source = move.source
+    return snapshot.slots[source.bag * 256 + source.slot]
+end
+
+function Bank.SendReturn(move, portion)
+    if not Bank.Session() or Bank.AutoReady(move.store) ~= move.store then return end
+    local item = bankSlot(move)
+    if (item and item.id ~= move.source.id) or (item and item.count or 0) ~= move.returned then return end
+    local id, count, locked = bagItem(portion.bag, portion.slot)
+    if id ~= move.source.id or count ~= portion.count or locked then return end
+    portion.before = Bank.InventoryCount(id)
+    ExtBankMove(portion.bag, portion.slot, move.source.bag, move.source.slot, 0)
+    return true
+end
+
+function Bank.ReturnResult(move, portion)
+    if not snapshot or snapshot.store ~= move.store then return end
+    local item = bankSlot(move)
+    if item and item.id == move.source.id and item.count == move.returned + portion.count and
+        portion.before - Bank.InventoryCount(item.id) == portion.count then
+        return true
+    end
 end
 
 function Bank.Result(move)

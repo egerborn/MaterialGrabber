@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2
+
+- Uses the craft quantity shown in the profession window.
+- Returns surplus from oversized stacks to their original Extended or Warband Bank slot.
+- Checks for temporary bag space before withdrawing an oversized stack and reports unconfirmed returns.
+
 ## 1.1.1
 
 - **Grab materials** always requests one craft. Use `/mg crafts <amount>` to request a batch.

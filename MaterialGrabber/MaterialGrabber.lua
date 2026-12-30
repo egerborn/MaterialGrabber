@@ -130,9 +130,18 @@ local function start(title, requests, unresolved)
     end
 end
 
+local function craftCount()
+    if shown(TradeSkillFrame) and shown(TradeSkillInputBox) then
+        return integer(TradeSkillInputBox:GetText())
+    end
+    return 1
+end
+
 local function grabRecipe(crafts)
     local name, index, countReagents, reagentInfo, reagentLink = recipeSelection()
     if not name then popup("Select a profession recipe first."); return end
+    crafts = crafts or craftCount()
+    if not crafts then popup("Enter a positive whole number of crafts."); return end
     local requests, unresolved = recipeRequests(index, crafts, countReagents, reagentInfo, reagentLink)
     local title = crafts > 1 and (name .. " x" .. crafts) or name
     start(title, requests, unresolved)
@@ -146,8 +155,37 @@ end
 
 local function skipTransfer(request, note, warning)
     request.skip, request.note = true, note
-    job.warning = warning
+    if job.warning then job.warning = job.warning .. "\n" .. warning else job.warning = warning end
     pending = nil
+end
+
+local function advanceReturn(request, now)
+    local move = pending
+    local portion = move.portion
+    if portion and portion.before and Bank.ReturnResult(move, portion) then
+        move.returned = move.returned + portion.count
+        job.moved = job.moved - portion.count
+        if move.returned == move.surplus then
+            pending = nil
+            return
+        end
+        move.portion, move.deadline = nil, now + 6
+        portion = nil
+    end
+    if now >= move.deadline or not Bank.Session() then
+        local outstanding = move.surplus - move.returned
+        skipTransfer(request, "surplus return unconfirmed",
+            ("Check your bags and the source bank for up to %d surplus %s. The return was not confirmed.")
+                :format(outstanding, request.name))
+        return
+    end
+    if InCombatLockdown() or GetCursorInfo() or Bank.AutoReady(move.store) ~= move.store then return end
+    if not portion then
+        portion = Bank.ReturnPortion(move)
+        if not portion then return end
+        move.portion = portion
+    end
+    if not portion.before and Bank.SendReturn(move, portion) then move.deadline = now + 6 end
 end
 
 local function advance()
@@ -156,15 +194,28 @@ local function advance()
     local request = job.requests[job.index]
 
     if pending then
+        if pending.returning then
+            advanceReturn(request, now)
+            return
+        end
         local gained = Bank.Result(pending)
         if gained then
             job.moved = job.moved + gained
-            if request.remaining then request.remaining = math.max(0, request.remaining - gained) end
+            if request.remaining then
+                request.remaining = math.max(0, request.remaining - gained + (pending.surplus or 0))
+            end
             local expected = pending.count
-            pending = nil
             if gained > expected then
                 skipTransfer(request, "bank moved more than requested",
                     request.name .. ": the bank moved more than requested.")
+            elseif pending.surplus and gained == expected then
+                pending.returning, pending.deadline = true, now + 6
+                return
+            elseif pending.surplus then
+                skipTransfer(request, "bank moved an unexpected quantity",
+                    request.name .. ": check the moved stack before trying again.")
+            else
+                pending = nil
             end
         elseif now >= pending.deadline then
             skipTransfer(request, "transfer unconfirmed", "Check your bags before retrying any unconfirmed transfer.")
@@ -234,7 +285,7 @@ local function attach(frame)
     button:SetHeight(22)
     button:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -22, 53)
     button:SetText("Grab materials")
-    button:SetScript("OnClick", function() grabRecipe(1) end)
+    button:SetScript("OnClick", function() grabRecipe() end)
     buttons[frame] = button
 end
 
@@ -242,8 +293,10 @@ local function updateButtons()
     attach(TradeSkillFrame)
     attach(CraftFrame)
     local hasRecipe = recipeSelection()
+    local crafts = craftCount()
+    local caption = crafts and crafts > 1 and ("Grab for %d crafts"):format(crafts) or "Grab materials"
     for _, button in pairs(buttons) do
-        button:SetText(job and "Grabbing..." or "Grab materials")
+        button:SetText(job and "Grabbing..." or caption)
         if job or not hasRecipe then button:Disable() else button:Enable() end
     end
 end
@@ -278,7 +331,7 @@ end)
 SLASH_MATERIALGRABBER1 = "/materialgrabber"
 SLASH_MATERIALGRABBER2 = "/mg"
 SlashCmdList.MATERIALGRABBER = function(text)
-    if not text or text:match("^%s*$") then grabRecipe(1); return end
+    if not text or text:match("^%s*$") then grabRecipe(); return end
     local crafts = integer(text:match("^%s*crafts%s+(%d+)%s*$"))
     if crafts then grabRecipe(crafts); return end
     local item, quantity = text:match("^%s*(.-)%s+(%d+)%s*$")
