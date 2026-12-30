@@ -1,0 +1,9 @@
+## Interface: 30300
+## Title: Material Grabber
+## Notes: Grab missing recipe materials directly from the profession window.
+## Version: 1.1.0
+## OptionalDeps: ProjectEbonhold
+
+Bank.lua
+MaterialGrabber.lua
+
